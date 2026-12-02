@@ -98,6 +98,14 @@ class Cursor:
 class Conn:
     def __init__(self, raw):
         self.raw = raw
+        self._closed = False
+
+    def __del__(self):
+        # safety net: a request that raised before close() must not leak a pooled connection
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def cursor(self):
         return Cursor(self)
@@ -118,6 +126,9 @@ class Conn:
         self.raw.rollback()
 
     def close(self):
+        if self._closed:
+            return
+        self._closed = True
         if USE_PG:
             global _pool
             try:
@@ -134,7 +145,13 @@ def connect(sqlite_path):
         global _pool
         if _pool is None:
             _pool = psycopg2.pool.ThreadedConnectionPool(1, 8, DATABASE_URL, connect_timeout=20)
-        raw = _pool.getconn()
+        try:
+            raw = _pool.getconn()
+        except psycopg2.pool.PoolError:
+            import gc, time
+            gc.collect()  # frees connections leaked by requests that errored before close()
+            time.sleep(0.05)
+            raw = _pool.getconn()
         if SCHEMA:
             with raw.cursor() as c:
                 c.execute('SET search_path TO ' + SCHEMA)
