@@ -135,7 +135,11 @@ class Conn:
                 self.raw.rollback()
                 _pool.putconn(self.raw)
             except Exception:
-                pass
+                # broken/stale connection (e.g. Neon closed the idle SSL link): drop it from the pool
+                try:
+                    _pool.putconn(self.raw, close=True)
+                except Exception:
+                    pass
         else:
             self.raw.close()
 
@@ -144,7 +148,7 @@ def connect(sqlite_path):
     if USE_PG:
         global _pool
         if _pool is None:
-            _pool = psycopg2.pool.ThreadedConnectionPool(1, 8, DATABASE_URL, connect_timeout=20)
+            _pool = psycopg2.pool.ThreadedConnectionPool(1, 8, DATABASE_URL, connect_timeout=20, keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
         try:
             raw = _pool.getconn()
         except psycopg2.pool.PoolError:
@@ -152,6 +156,18 @@ def connect(sqlite_path):
             gc.collect()  # frees connections leaked by requests that errored before close()
             time.sleep(0.05)
             raw = _pool.getconn()
+        for _ in range(3):  # discard stale pooled connections before use
+            try:
+                with raw.cursor() as _c:
+                    _c.execute('SELECT 1')
+                raw.rollback()
+                break
+            except Exception:
+                try:
+                    _pool.putconn(raw, close=True)
+                except Exception:
+                    pass
+                raw = _pool.getconn()
         if SCHEMA:
             with raw.cursor() as c:
                 c.execute('SET search_path TO ' + SCHEMA)
