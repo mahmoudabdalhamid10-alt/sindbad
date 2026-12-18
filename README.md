@@ -110,6 +110,8 @@ The demo catalogue holds **120 wholesale listings** across 8 B2B categories and 
 
 ## Deployment
 
+**Keep-alive removed deliberately on 19 Dec 2026.** The demo used to self-ping (in-app thread, a GitHub Action and an HTTP health check path) so it never slept; that kept the Render free instance awake 24/7 and burned the workspace's 750 monthly free instance hours. The service now sleeps when idle, so the first visit takes about a minute. Do not add a keep-alive back.
+
 The live demo runs on Render (free web service) with a free Neon Postgres database. Before real production use you would still need a strong `SINDBAD_SECRET`, migrations, rate limiting, CSRF protection, audit logs, backups, supplier verification and real payment and shipping integrations. No payment is collected in the demo.
 
 ## Product photos
