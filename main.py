@@ -501,15 +501,11 @@ def list_quotes(rfq_id:int,u=Depends(require_user)):
  rows=[dict(r) for r in c.execute('SELECT q.id,q.rfq_id,q.price,q.currency,q.lead_time,q.notes,q.created_at,u.company supplier_company,u.country supplier_country FROM quotations q JOIN users u ON u.id=q.supplier_id WHERE q.rfq_id=? ORDER BY q.price ASC',(rfq_id,)).fetchall()];c.close();return rows
 
 
-import threading, time, urllib.request
-def _warm_and_keepalive():
-    """Fit the recommender once at startup so the first visitor does not wait, and, on Render, ping our own public URL
-    every 10 minutes so the free instance is not put to sleep for inactivity."""
+import threading
+def _warm_model():
+    """Fit the recommender once at startup so the first visitor does not wait.
+    Keep-alive removed deliberately on 19 Dec 2026: the self-ping kept the free instance awake around
+    the clock and burned the workspace's 750 monthly free instance hours. Do not add it back."""
     try:ml_model()
     except Exception:pass
-    url=os.environ.get('RENDER_EXTERNAL_URL')
-    while url:
-        time.sleep(600)
-        try:urllib.request.urlopen(url.rstrip('/')+'/api/health',timeout=30).read()
-        except Exception:pass
-threading.Thread(target=_warm_and_keepalive,daemon=True).start()
+threading.Thread(target=_warm_model,daemon=True).start()
