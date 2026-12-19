@@ -4,14 +4,31 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field
 from recommender import Recommender, DEFAULT_WEIGHTS, load_synthetic
 import dbcompat
-import base64, sqlite3, os, hashlib, hmac, secrets, json
-from datetime import datetime, timedelta
+import base64, sqlite3, os, hashlib, hmac, secrets, json, re, time
+from datetime import datetime, timedelta, timezone
 
 BASE=os.path.dirname(os.path.abspath(__file__))
 DB=os.path.join(BASE,'sindbad.db')
-SECRET=os.environ.get('SINDBAD_SECRET','local-dev-change-before-deployment').encode()
+DEFAULT_SECRET='local-dev-change-before-deployment'
+SECRET=os.environ.get('SINDBAD_SECRET',DEFAULT_SECRET).encode()
+# Sessions are signed with SINDBAD_SECRET, so the built-in default would let anyone forge a login cookie.
+# Local runs (SQLite, no DATABASE_URL) keep working as before; a real deployment must set its own secret.
+if os.environ.get('DATABASE_URL','').strip() and os.environ.get('SINDBAD_SECRET','').strip() in ('',DEFAULT_SECRET):
+ raise SystemExit('Sindbad refused to start: DATABASE_URL is set but SINDBAD_SECRET is still the built-in default.\n'
+  'Session cookies are signed with SINDBAD_SECRET, so the default value would let anyone forge a login.\n'
+  'Set SINDBAD_SECRET to a long random value (on Render: envVars generateValue: true) and start again.\n'
+  'لو شغال على قاعدة بيانات حقيقية: لازم تحدد SINDBAD_SECRET بقيمة عشوائية طويلة، القيمة الافتراضية غير آمنة.')
 app=FastAPI(title='Sindbad | AI-powered Global B2B Marketplace',version='2.0.0')
 CATEGORY_ART={'Electronics':'electronics','Apparel & Textiles':'apparel','Home & Kitchen':'home-kitchen','Food & Agriculture':'food','Safety & PPE':'safety','Sports & Outdoors':'sports','Packaging':'packaging','Industrial Equipment':'industrial'}
+PHOTO_ID=re.compile(r'^photo-\d{10,}-[0-9a-f]{6,}$')
+def seed_image(photo,category):
+ """Image for a seeded product: the stock photo only when its id looks real, else the local category art."""
+ if photo and PHOTO_ID.match(photo):return f'https://images.unsplash.com/{photo}?auto=format&fit=crop&w=900&q=80'
+ return '/static/art/'+CATEGORY_ART.get(category,'packaging')+'.svg'
+def usable_image(img):
+ """True when the stored value can actually be served: a local path, a URL, or an inline image."""
+ img=(img or '').strip()
+ return bool(img) and ' ' not in img and img.startswith(('/','http://','https://','data:'))
 PHOTOS={}
 _pd=os.path.join(BASE,'photos')
 if os.path.isdir(_pd):
@@ -25,9 +42,13 @@ app.mount('/static',StaticFiles(directory=os.path.join(BASE,'static')),name='sta
 def db():
     return dbcompat.connect(DB)
 
+def utcnow():
+    """Current UTC time, timezone aware (utcnow() is deprecated in Python 3.12)."""
+    return datetime.now(timezone.utc)
+
 def pw_hash(password,salt): return hashlib.pbkdf2_hmac('sha256',password.encode(),bytes.fromhex(salt),180000).hex()
 def token_for(uid):
-    payload=f'{uid}:{int((datetime.utcnow()+timedelta(days=7)).timestamp())}'
+    payload=f'{uid}:{int((utcnow()+timedelta(days=7)).timestamp())}'
     return payload+'.'+hmac.new(SECRET,payload.encode(),'sha256').hexdigest()
 def user_by_id(uid):
     c=db(); r=c.execute('SELECT id,name,email,role,company,country,created_at FROM users WHERE id=?',(uid,)).fetchone(); a=c.execute("SELECT 1 FROM user_roles WHERE user_id=? AND role='admin'",(uid,)).fetchone() if r else None; c.close()
@@ -40,7 +61,7 @@ def current_user(request:Request):
         payload,sig=tok.rsplit('.',1); exp_sig=hmac.new(SECRET,payload.encode(),'sha256').hexdigest()
         if not hmac.compare_digest(sig,exp_sig):return None
         uid,exp=payload.split(':')
-        if int(exp)<int(datetime.utcnow().timestamp()):return None
+        if int(exp)<int(utcnow().timestamp()):return None
         return user_by_id(int(uid))
     except Exception:return None
 def require_user(request:Request):
@@ -60,7 +81,7 @@ class EventIn(BaseModel): product_id:int; event_type:str='view'
 
 def sync_accounts(c):
  """Keep roles / user_roles / suppliers in step with users (idempotent)."""
- now=datetime.utcnow().isoformat()
+ now=utcnow().isoformat()
  for name,desc in [('buyer','Buys products, sends RFQs'),('supplier','Lists products, answers RFQs'),('admin','Can see users, events and recommender stats')]:
   if not c.execute('SELECT 1 FROM roles WHERE name=?',(name,)).fetchone():c.execute('INSERT INTO roles(name,description) VALUES(?,?)',(name,desc))
  c.execute('INSERT INTO user_roles(user_id,role,granted_at) SELECT id,role,? FROM users WHERE NOT EXISTS(SELECT 1 FROM user_roles ur WHERE ur.user_id=users.id AND ur.role=users.role)',(now,))
@@ -115,7 +136,7 @@ def init_db():
  demo=[('Demo Supplier','demo@sindbad.com','supplier','Sindbad Global Trading','Egypt','demo1234'),('Atlas Wholesale','atlas@sindbad.com','supplier','Atlas Wholesale Co.','Turkey','demo1234'),('Nova Industrial','nova@sindbad.com','supplier','Nova Industrial Supply','China','demo1234'),('Demo Buyer','buyer@sindbad.com','buyer','Cairo Retail Group','Egypt','buyer1234')]
  for name,email,role,company,country,pw in demo:
   if not q.execute('SELECT id FROM users WHERE email=?',(email,)).fetchone():
-   salt=secrets.token_hex(16); q.execute('INSERT INTO users(name,email,salt,password_hash,role,company,country,created_at) VALUES(?,?,?,?,?,?,?,?)',(name,email,salt,pw_hash(pw,salt),role,company,country,datetime.utcnow().isoformat()))
+   salt=secrets.token_hex(16); q.execute('INSERT INTO users(name,email,salt,password_hash,role,company,country,created_at) VALUES(?,?,?,?,?,?,?,?)',(name,email,salt,pw_hash(pw,salt),role,company,country,utcnow().isoformat()))
  if q.execute('SELECT COUNT(*) n FROM products').fetchone()['n']==0:
   suppliers={r['email']:r['id'] for r in q.execute("SELECT id,email FROM users WHERE role='supplier'").fetchall()}
   # title, category, description, price, MOQ, stock, image, origin, supplier, lead, tags
@@ -128,9 +149,9 @@ def init_db():
   ('Premium dried dates','Food & Agriculture','Premium whole dried dates, export grade, available in bulk food-service packaging.',2.10,1000,25000,'photo-1601493700631-2b16ec4b4716','Egypt','demo@sindbad.com','5-10 days','dates,food,agriculture'),
   ('Corrugated shipping cartons','Packaging','Heavy-duty corrugated cartons with custom dimensions and printed branding.',0.42,2000,50000,'photo-1607082349566-187342175e2f','Turkey','atlas@sindbad.com','10-20 days','packaging,cartons,shipping'),
   ('Solar street lights','Electronics','Integrated solar LED street lights with high-efficiency panels and lithium battery.',39.00,30,1600,'photo-1509391366360-2e959784a276','China','nova@sindbad.com','20-35 days','solar,lighting,energy'),
-  ('Commercial office chairs','Home & Kitchen','Ergonomic mesh office chairs for commercial fit-outs and bulk procurement.',42.00,20,900,'photo-150 cadeira','Turkey','atlas@sindbad.com','15-25 days','furniture,office,chair'),
+  ('Commercial office chairs','Home & Kitchen','Ergonomic mesh office chairs for commercial fit-outs and bulk procurement.',42.00,20,900,'','Turkey','atlas@sindbad.com','15-25 days','furniture,office,chair'),
   ('Reusable shopping bags','Packaging','Reusable non-woven shopping bags with custom logo printing.',0.38,3000,60000,'photo-1597481499666-130f8eb0a9','Egypt','demo@sindbad.com','7-12 days','bags,packaging,retail'),
-  ('Industrial water pumps','Industrial Equipment','Heavy-duty centrifugal water pumps for agriculture and industrial facilities.',118.00,5,240,'photo- насос','China','nova@sindbad.com','25-40 days','pump,industrial,water'),
+  ('Industrial water pumps','Industrial Equipment','Heavy-duty centrifugal water pumps for agriculture and industrial facilities.',118.00,5,240,'','China','nova@sindbad.com','25-40 days','pump,industrial,water'),
   ('Basmati rice bulk','Food & Agriculture','Long-grain premium basmati rice for distributors and food service buyers.',1.65,5000,80000,'photo-1586201375761-83865001e31c','India','atlas@sindbad.com','18-30 days','rice,food,grain'),
   ('Safety helmets EN-rated','Safety & PPE','Industrial protective helmets with adjustable suspension and ventilation.',3.10,300,10000,'photo-1504307651254-35680f356dfd','China','nova@sindbad.com','12-20 days','helmet,safety,ppe'),
   ('Cotton bed linen sets','Apparel & Textiles','Hotel-grade cotton bedding sets with multiple thread-count options.',18.50,100,1800,'photo-1631049307264-da0ec9d70304','Egypt','demo@sindbad.com','10-18 days','cotton,bedding,textile'),
@@ -141,12 +162,12 @@ def init_db():
   ('Glass food storage containers','Home & Kitchen','Borosilicate glass food containers with airtight lids for retail.',4.60,200,5000,'photo-1603199506016-b9a594b593c0','Turkey','atlas@sindbad.com','15-22 days','glass,kitchen,storage'),
   ('Kraft paper bags','Packaging','Recyclable kraft paper bags for retail, restaurants and branded packaging.',0.19,5000,100000,'photo-1607082348824-0a96f2a4b9da','Egypt','demo@sindbad.com','6-12 days','paper,packaging,eco'),
   ('Copper electrical cable','Electronics','PVC insulated copper cable for commercial electrical installations.',0.76,3000,70000,'photo-1558618666-fcd25c85cd64','China','nova@sindbad.com','20-30 days','cable,electrical,copper'),
-  ('Leather safety work boots','Safety & PPE','Protective leather work boots with reinforced toe cap and anti-slip sole.',21.00,100,2500,'photo- boots','Turkey','atlas@sindbad.com','18-28 days','boots,safety,workwear'),
-  ('Frozen strawberry IQF','Food & Agriculture','Individually quick frozen strawberries for food manufacturing and distributors.',2.80,1000,18000,'photo- frozen','Egypt','demo@sindbad.com','5-12 days','frozen,fruit,food'),
+  ('Leather safety work boots','Safety & PPE','Protective leather work boots with reinforced toe cap and anti-slip sole.',21.00,100,2500,'','Turkey','atlas@sindbad.com','18-28 days','boots,safety,workwear'),
+  ('Frozen strawberry IQF','Food & Agriculture','Individually quick frozen strawberries for food manufacturing and distributors.',2.80,1000,18000,'','Egypt','demo@sindbad.com','5-12 days','frozen,fruit,food'),
   ('Camping LED lantern','Sports & Outdoors','Rechargeable outdoor LED lantern for camping and emergency supply channels.',6.90,100,3500,'photo-1504851149312-7a075b496cc7','China','nova@sindbad.com','15-25 days','camping,outdoor,lighting')]
   for title,cat,desc,price,moq,stock,photo,origin,email,lead,tags in items:
-   image=f'https://images.unsplash.com/{photo}?auto=format&fit=crop&w=900&q=80' if photo.startswith('photo-') and ' ' not in photo else 'https://images.unsplash.com/photo-1553413077-190dd305871c?auto=format&fit=crop&w=900&q=80'
-   q.execute('INSERT INTO products(supplier_id,title,category,description,price,currency,moq,stock,image,origin,created_at,lead_time,tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(suppliers[email],title,cat,desc,price,'USD',moq,stock,image,origin,datetime.utcnow().isoformat(),lead,tags))
+   image=seed_image(photo,cat)
+   q.execute('INSERT INTO products(supplier_id,title,category,description,price,currency,moq,stock,image,origin,created_at,lead_time,tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(suppliers[email],title,cat,desc,price,'USD',moq,stock,image,origin,utcnow().isoformat(),lead,tags))
  suppliers={r['email']:r['id'] for r in q.execute("SELECT id,email FROM users WHERE role='supplier'").fetchall()}
  # Expanded catalogue: 96 additional curated demo listings across the existing categories.
  # This runs only for a fresh database; existing installations are upgraded additively below.
@@ -173,12 +194,16 @@ def init_db():
    lead=['7-14 days','10-18 days','12-20 days','15-25 days'][i%4]
    desc=f'{title} supplied for distributors, importers and commercial procurement. Bulk order options, export packing and supplier quotation available.'
    image=f'https://images.unsplash.com/{photo}?auto=format&fit=crop&w=900&q=80'
-   q.execute('INSERT INTO products(supplier_id,title,category,description,price,currency,moq,stock,image,origin,created_at,lead_time,tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(supplier_id,title,cat,desc,prices[i],'USD',moq,stock,image,origin,datetime.utcnow().isoformat(),lead,tags))
+   q.execute('INSERT INTO products(supplier_id,title,category,description,price,currency,moq,stock,image,origin,created_at,lead_time,tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(supplier_id,title,cat,desc,prices[i],'USD',moq,stock,image,origin,utcnow().isoformat(),lead,tags))
  # Seed photos were hot-linked stock images that did not match the products. Use local category art instead.
  for cat,slug in CATEGORY_ART.items():
   q.execute("UPDATE products SET image=? WHERE category=? AND image LIKE 'https://images.unsplash.com/%'",('/static/art/'+slug+'.svg',cat))
  for pid in PHOTOS:
   q.execute("UPDATE products SET image=? WHERE id=? AND image LIKE '/static/art/%'",('/photo/%d.jpg'%pid,pid))
+ # Never serve a broken image path: a leftover value that is not a local path or a URL falls back to the category art.
+ for row in q.execute('SELECT id,category,image FROM products').fetchall():
+  if not usable_image(row['image']):
+   q.execute('UPDATE products SET image=? WHERE id=?',('/static/art/'+CATEGORY_ART.get(row['category'],'packaging')+'.svg',row['id']))
  seed_reference_data(c)
  c.commit(); c.close()
 init_db()
@@ -197,13 +222,57 @@ def register(x:Register,response:Response):
  if x.role not in ('buyer','supplier'):raise HTTPException(400,'Choose buyer or supplier')
  salt=secrets.token_hex(16); c=db()
  try:
-  cur=c.execute('INSERT INTO users(name,email,salt,password_hash,role,company,country,created_at) VALUES(?,?,?,?,?,?,?,?)',(x.name,x.email.lower(),salt,pw_hash(x.password,salt),x.role,x.company,x.country,datetime.utcnow().isoformat())); sync_accounts(c); c.commit(); uid=cur.lastrowid
+  cur=c.execute('INSERT INTO users(name,email,salt,password_hash,role,company,country,created_at) VALUES(?,?,?,?,?,?,?,?)',(x.name,x.email.lower(),salt,pw_hash(x.password,salt),x.role,x.company,x.country,utcnow().isoformat())); sync_accounts(c); c.commit(); uid=cur.lastrowid
  except dbcompat.IntegrityError:c.close();raise HTTPException(409,'An account with this email already exists')
  c.close();response.set_cookie('sindbad_session',token_for(uid),httponly=True,samesite='lax',max_age=604800);return {'ok':True,'user':user_by_id(uid)}
+# ---- login rate limit -------------------------------------------------------------------------
+# A small in-process guard: a few failed sign-ins per IP and per account, then a short lockout.
+# Everything lives in memory, so a restart clears it and no account can be locked out for good.
+LOGIN_MAX_FAILS=5        # failed attempts before the lockout starts
+LOGIN_WINDOW=600         # seconds; older failures are forgotten
+LOGIN_LOCKOUT=60         # seconds the IP / account stays locked out
+_login_fails={}          # key -> [unix time of recent failures]
+_login_locked={}         # key -> unix time the lockout ends
+
+def _client_ip(request):
+ """The visitor's IP. On Render the request arrives from its proxy, so prefer X-Forwarded-For."""
+ fwd=(request.headers.get('x-forwarded-for') or '').split(',')[0].strip()
+ host=(request.client.host if getattr(request,'client',None) else None) or ''
+ return fwd or host or 'unknown'
+
+def _login_keys(request,email):
+ return ['ip:'+_client_ip(request),'account:'+(email or '').strip().lower()]
+
+def _login_wait(keys,now):
+ """Seconds left on a lockout, 0 when the caller may try again."""
+ for k in keys:
+  left=_login_locked.get(k,0)-now
+  if left>0:return int(left)+1
+ return 0
+
+def _login_failed(keys,now):
+ for k in keys:
+  hits=[t for t in _login_fails.get(k,()) if now-t<LOGIN_WINDOW]
+  hits.append(now)
+  if len(hits)>=LOGIN_MAX_FAILS:
+   _login_locked[k]=now+LOGIN_LOCKOUT;hits=[]
+  _login_fails[k]=hits
+ if len(_login_fails)>2000:  # keep the counters bounded on a long-running server
+  for k in [k for k,v in _login_fails.items() if not v or now-v[-1]>=LOGIN_WINDOW]:_login_fails.pop(k,None)
+
+def _login_ok(keys):
+ for k in keys:_login_fails.pop(k,None);_login_locked.pop(k,None)
+
 @app.post('/api/login')
-def login(x:Login,response:Response):
+def login(x:Login,response:Response,request:Request):
+ keys=_login_keys(request,x.email);now=time.time();wait=_login_wait(keys,now)
+ if wait:
+  raise HTTPException(429,'Too many sign-in attempts. Try again in %d seconds. | محاولات دخول كثيرة، جرّب تاني بعد %d ثانية.'%(wait,wait),headers={'Retry-After':str(wait)})
  c=db();u=c.execute('SELECT * FROM users WHERE email=?',(x.email.lower(),)).fetchone();c.close()
- if not u or not hmac.compare_digest(pw_hash(x.password,u['salt']),u['password_hash']):raise HTTPException(401,'Email or password is incorrect')
+ if not u or not hmac.compare_digest(pw_hash(x.password,u['salt']),u['password_hash']):
+  _login_failed(keys,now)
+  raise HTTPException(401,'Email or password is incorrect')
+ _login_ok(keys)
  response.set_cookie('sindbad_session',token_for(u['id']),httponly=True,samesite='lax',max_age=604800);return {'ok':True,'user':user_by_id(u['id'])}
 @app.post('/api/logout')
 def logout(response:Response):response.delete_cookie('sindbad_session');return {'ok':True}
@@ -224,7 +293,7 @@ def product_detail(pid:int,request:Request):
  if not r:raise HTTPException(404,'Product not found')
  u=current_user(request)
  if u:
-  c=db();c.execute('INSERT INTO interactions(user_id,product_id,event_type,created_at) VALUES(?,?,?,?)',(u['id'],pid,'view',datetime.utcnow().isoformat()));c.commit();c.close()
+  c=db();c.execute('INSERT INTO interactions(user_id,product_id,event_type,created_at) VALUES(?,?,?,?)',(u['id'],pid,'view',utcnow().isoformat()));c.commit();c.close()
  return dict(r)
 @app.get('/api/categories')
 def categories():
@@ -237,7 +306,7 @@ def suppliers(q:str=''):
 @app.post('/api/products')
 def add_product(x:ProductIn,u=Depends(require_user)):
  if u['role']!='supplier':raise HTTPException(403,'Supplier account required')
- c=db();cur=c.execute('INSERT INTO products(supplier_id,title,category,description,price,currency,moq,stock,image,origin,created_at,lead_time,tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(u['id'],x.title,x.category,x.description,x.price,x.currency,x.moq,x.stock,x.image,x.origin or u['country'],datetime.utcnow().isoformat(),x.lead_time,x.tags));c.commit();pid=cur.lastrowid;c.close();return {'ok':True,'id':pid}
+ c=db();cur=c.execute('INSERT INTO products(supplier_id,title,category,description,price,currency,moq,stock,image,origin,created_at,lead_time,tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',(u['id'],x.title,x.category,x.description,x.price,x.currency,x.moq,x.stock,x.image,x.origin or u['country'],utcnow().isoformat(),x.lead_time,x.tags));c.commit();pid=cur.lastrowid;c.close();return {'ok':True,'id':pid}
 @app.put('/api/products/{pid}')
 def update_product(pid:int,x:ProductIn,u=Depends(require_user)):
  c=db();p=c.execute('SELECT supplier_id FROM products WHERE id=?',(pid,)).fetchone()
@@ -343,7 +412,7 @@ def admin_set_admin(uid:int,x:AdminRole,a=Depends(require_admin)):
     c=db()
     if not c.execute('SELECT 1 FROM users WHERE id=?',(uid,)).fetchone():c.close();raise HTTPException(404,'User not found')
     if x.admin:
-        if not c.execute("SELECT 1 FROM user_roles WHERE user_id=? AND role='admin'",(uid,)).fetchone():c.execute("INSERT INTO user_roles(user_id,role,granted_at) VALUES(?,?,?)",(uid,'admin',datetime.utcnow().isoformat()))
+        if not c.execute("SELECT 1 FROM user_roles WHERE user_id=? AND role='admin'",(uid,)).fetchone():c.execute("INSERT INTO user_roles(user_id,role,granted_at) VALUES(?,?,?)",(uid,'admin',utcnow().isoformat()))
     else:c.execute("DELETE FROM user_roles WHERE user_id=? AND role='admin'",(uid,))
     c.commit();c.close();return {'ok':True,'admin':x.admin}
 def _admin_product_vals(x):
@@ -358,7 +427,7 @@ def admin_get_product(pid:int,a=Depends(require_admin)):
 @app.post('/api/admin/products')
 def admin_add_product(x:AdminProduct,a=Depends(require_admin)):
     v=_admin_product_vals(x);c=db()
-    cur=c.execute('INSERT INTO products(supplier_id,title,category,description,price,currency,moq,stock,image,origin,lead_time,tags,active,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',v+(datetime.utcnow().isoformat(),))
+    cur=c.execute('INSERT INTO products(supplier_id,title,category,description,price,currency,moq,stock,image,origin,lead_time,tags,active,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',v+(utcnow().isoformat(),))
     c.commit();pid=cur.lastrowid;c.close();_ML['key']=None;return {'ok':True,'id':pid}
 @app.put('/api/admin/products/{pid}')
 def admin_update_product(pid:int,x:AdminProduct,a=Depends(require_admin)):
@@ -386,7 +455,7 @@ def track_event(x:EventIn,u=Depends(require_user)):
  if x.event_type not in ('view','click','cart','purchase','favorite'):raise HTTPException(400,'Unsupported interaction')
  c=db();exists=c.execute('SELECT id FROM products WHERE id=? AND active=1',(x.product_id,)).fetchone()
  if not exists:c.close();raise HTTPException(404,'Product not found')
- c.execute('INSERT INTO interactions(user_id,product_id,event_type,created_at) VALUES(?,?,?,?)',(u['id'],x.product_id,x.event_type,datetime.utcnow().isoformat()));c.commit();c.close();return {'ok':True}
+ c.execute('INSERT INTO interactions(user_id,product_id,event_type,created_at) VALUES(?,?,?,?)',(u['id'],x.product_id,x.event_type,utcnow().isoformat()));c.commit();c.close();return {'ok':True}
 @app.get('/api/recommendations')
 def recommendations(request:Request,limit:int=12):
     """Personalised row. Signed-in buyers with history are scored by the hybrid ML model from their own events and
@@ -427,8 +496,8 @@ def toggle_favorite(pid:int,u=Depends(require_user)):
  if exists:c.execute('DELETE FROM favorites WHERE user_id=? AND product_id=?',(u['id'],pid));saved=False
  else:
   if not c.execute('SELECT 1 FROM products WHERE id=? AND active=1',(pid,)).fetchone():c.close();raise HTTPException(404,'Product not found')
-  c.execute('INSERT INTO favorites(user_id,product_id,created_at) VALUES(?,?,?)',(u['id'],pid,datetime.utcnow().isoformat()));saved=True
-  c.execute('INSERT INTO interactions(user_id,product_id,event_type,created_at) VALUES(?,?,?,?)',(u['id'],pid,'favorite',datetime.utcnow().isoformat()))
+  c.execute('INSERT INTO favorites(user_id,product_id,created_at) VALUES(?,?,?)',(u['id'],pid,utcnow().isoformat()));saved=True
+  c.execute('INSERT INTO interactions(user_id,product_id,event_type,created_at) VALUES(?,?,?,?)',(u['id'],pid,'favorite',utcnow().isoformat()))
  c.commit();c.close();return {'ok':True,'saved':saved}
 @app.post('/api/orders')
 def create_order(x:OrderIn,u=Depends(require_user)):
@@ -440,11 +509,11 @@ def create_order(x:OrderIn,u=Depends(require_user)):
    p=c.execute('SELECT id,title,price,currency,moq,stock,supplier_id FROM products WHERE id=? AND active=1',(item.product_id,)).fetchone();qty=item.quantity
    if not p or qty<p['moq'] or qty>p['stock']:raise HTTPException(400,'Product unavailable or quantity is below MOQ / above stock')
    total+=p['price']*qty;normalized.append({'product_id':p['id'],'title':p['title'],'quantity':qty,'unit_price':p['price'],'currency':p['currency'],'supplier_id':p['supplier_id']})
-  cur=c.execute('INSERT INTO orders(buyer_id,total,currency,status,items_json,created_at) VALUES(?,?,?,?,?,?)',(u['id'],total,'USD','pending',json.dumps(normalized),datetime.utcnow().isoformat()));oid=cur.lastrowid
+  cur=c.execute('INSERT INTO orders(buyer_id,total,currency,status,items_json,created_at) VALUES(?,?,?,?,?,?)',(u['id'],total,'USD','pending',json.dumps(normalized),utcnow().isoformat()));oid=cur.lastrowid
   for item in normalized:
    stock_update=c.execute('UPDATE products SET stock=stock-? WHERE id=? AND stock>=?',(item['quantity'],item['product_id'],item['quantity']))
    if stock_update.rowcount != 1: raise HTTPException(409,'Stock changed while placing your order; please refresh the cart')
-   c.execute('INSERT INTO interactions(user_id,product_id,event_type,created_at) VALUES(?,?,?,?)',(u['id'],item['product_id'],'purchase',datetime.utcnow().isoformat()))
+   c.execute('INSERT INTO interactions(user_id,product_id,event_type,created_at) VALUES(?,?,?,?)',(u['id'],item['product_id'],'purchase',utcnow().isoformat()))
   c.commit()
  except Exception:c.rollback();c.close();raise
  c.close();return {'ok':True,'order_id':oid,'total':round(total,2),'status':'pending','note':'Demo order only. No payment was collected.'}
@@ -459,7 +528,7 @@ def orders(u=Depends(require_user)):
 @app.post('/api/rfqs')
 def create_rfq(x:RFQIn,u=Depends(require_user)):
  if u['role']!='buyer':raise HTTPException(403,'Buyer account required')
- c=db();cur=c.execute('INSERT INTO rfqs(buyer_id,title,details,quantity,target_price,destination,created_at) VALUES(?,?,?,?,?,?,?)',(u['id'],x.title,x.details,x.quantity,x.target_price,x.destination,datetime.utcnow().isoformat()));c.commit();rid=cur.lastrowid;c.close();return {'ok':True,'id':rid}
+ c=db();cur=c.execute('INSERT INTO rfqs(buyer_id,title,details,quantity,target_price,destination,created_at) VALUES(?,?,?,?,?,?,?)',(u['id'],x.title,x.details,x.quantity,x.target_price,x.destination,utcnow().isoformat()));c.commit();rid=cur.lastrowid;c.close();return {'ok':True,'id':rid}
 @app.get('/api/rfqs')
 def rfqs(u=Depends(require_user)):
  c=db()
@@ -489,7 +558,7 @@ def submit_quote(rfq_id:int,x:QuoteIn,u=Depends(require_user)):
  c=db();rfq=c.execute("SELECT id FROM rfqs WHERE id=? AND status='open'",(rfq_id,)).fetchone()
  if not rfq:c.close();raise HTTPException(404,'Open RFQ not found')
  try:
-  cur=c.execute('INSERT INTO quotations(rfq_id,supplier_id,price,currency,lead_time,notes,created_at) VALUES(?,?,?,?,?,?,?)',(rfq_id,u['id'],x.price,x.currency,x.lead_time,x.notes,datetime.utcnow().isoformat()));c.commit();qid=cur.lastrowid
+  cur=c.execute('INSERT INTO quotations(rfq_id,supplier_id,price,currency,lead_time,notes,created_at) VALUES(?,?,?,?,?,?,?)',(rfq_id,u['id'],x.price,x.currency,x.lead_time,x.notes,utcnow().isoformat()));c.commit();qid=cur.lastrowid
  except dbcompat.IntegrityError:c.close();raise HTTPException(409,'You already submitted a quotation for this request')
  c.close();return {'ok':True,'quote_id':qid}
 
