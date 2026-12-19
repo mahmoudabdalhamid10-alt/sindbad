@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = 8000
@@ -42,7 +42,7 @@ def seed():
     import secrets
 
     c = main.db()
-    now = datetime.utcnow().isoformat()
+    now = datetime.now(timezone.utc).isoformat()
 
     # a local admin so the admin panel can be shown in the demo
     row = c.execute('SELECT id FROM users WHERE email=?', (ADMIN_EMAIL,)).fetchone()
