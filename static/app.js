@@ -80,7 +80,7 @@ function renderAuth(){
   else if(al)al.remove();
 }
 $('#authBtn').onclick=async()=>{
-  if(state.user){await api('/api/logout',{method:'POST'});state.user=null;state.favIds=new Set();renderAuth();renderAll();return;}
+  if(state.user){await api('/api/logout',{method:'POST'});state.user=null;state.favIds=new Set();renderAuth();renderAll();loadRecos();return;}
   openModal('authModal');
 };
 $('#tabLogin').onclick=()=>{$('#tabLogin').classList.add('active');$('#tabRegister').classList.remove('active');$('#loginForm').classList.remove('hidden');$('#registerForm').classList.add('hidden');};
@@ -104,6 +104,7 @@ async function afterAuth(){
     try{const favs=await api('/api/favorites');state.favIds=new Set(favs.map(f=>f.id));}catch(e){}
   }
   renderAll();
+  await loadRecos();
 }
 
 /* ---------- products ---------- */
